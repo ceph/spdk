@@ -228,7 +228,7 @@ bdev_rbd_cluster_free(struct bdev_rbd_cluster *entry)
 	free(entry);
 }
 
-static void
+int
 bdev_rbd_put_cluster(rados_t **cluster)
 {
 	struct bdev_rbd_cluster *entry;
@@ -237,7 +237,7 @@ bdev_rbd_put_cluster(rados_t **cluster)
 
 	/* No need go through the map if *cluster equals to NULL */
 	if (*cluster == NULL) {
-		return;
+		return -1;
 	}
 
 	pthread_mutex_lock(&g_map_bdev_rbd_cluster_mutex);
@@ -250,11 +250,12 @@ bdev_rbd_put_cluster(rados_t **cluster)
 		entry->ref--;
 		*cluster = NULL;
 		pthread_mutex_unlock(&g_map_bdev_rbd_cluster_mutex);
-		return;
+		return 0;
 	}
 
 	pthread_mutex_unlock(&g_map_bdev_rbd_cluster_mutex);
 	SPDK_ERRLOG("Cannot find the entry for cluster=%p\n", cluster);
+	return -1;
 }
 
 static void
@@ -430,21 +431,18 @@ bdev_rados_cluster_init(const char *user_id, const char *const *config,
 	return 0;
 }
 
-static int
+int
 bdev_rbd_get_cluster(const char *cluster_name, rados_t **cluster)
 {
 	struct bdev_rbd_cluster *entry;
 
-	if (cluster == NULL) {
-		SPDK_ERRLOG("cluster should not be NULL\n");
-		return -1;
-	}
-
 	pthread_mutex_lock(&g_map_bdev_rbd_cluster_mutex);
 	STAILQ_FOREACH(entry, &g_map_bdev_rbd_cluster, link) {
 		if (strcmp(cluster_name, entry->name) == 0) {
-			entry->ref++;
-			*cluster = &entry->cluster;
+			if (cluster != NULL) {
+				entry->ref++;
+				*cluster = &entry->cluster;
+			}
 			pthread_mutex_unlock(&g_map_bdev_rbd_cluster_mutex);
 			return 0;
 		}
@@ -1289,9 +1287,13 @@ bdev_rbd_io_type_supported(void *ctx, enum spdk_bdev_io_type io_type)
 
 	switch (io_type) {
 	case SPDK_BDEV_IO_TYPE_READ:
-	case SPDK_BDEV_IO_TYPE_UNMAP:
 	case SPDK_BDEV_IO_TYPE_FLUSH:
 	case SPDK_BDEV_IO_TYPE_RESET:
+		return true;
+	case SPDK_BDEV_IO_TYPE_UNMAP:
+		if (rbd && rbd->ignore_unmap_for_encrypted && rbd->encryption_entries_count > 0) {
+			return false;
+		}
 		return true;
 	case SPDK_BDEV_IO_TYPE_WRITE:
 	case SPDK_BDEV_IO_TYPE_WRITE_ZEROES:
