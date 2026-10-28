@@ -315,6 +315,8 @@ struct spdk_nvmf_tcp_qpair {
 
 	/* Wait until the host terminates the connection (e.g. after sending C2HTermReq) */
 	bool					wait_terminate;
+	/* A PDU write failed; nvmf_tcp_poll_group_poll() finishes the disconnect. */
+	bool					write_err;
 
 	/* Timer used to destroy qpair after detecting transport error issue if initiator does
 	 *  not close the connection.
@@ -344,6 +346,8 @@ struct spdk_nvmf_tcp_poll_group {
 
 	TAILQ_HEAD(, spdk_nvmf_tcp_qpair)	qpairs;
 	TAILQ_HEAD(, spdk_nvmf_tcp_qpair)	await_req;
+	/* Number of qpairs in this group with write_err set */
+	uint32_t				num_write_err;
 
 	struct spdk_io_channel			*accel_channel;
 	struct spdk_nvmf_tcp_control_msg_list	*control_msg_list;
@@ -1136,6 +1140,29 @@ nvmf_tcp_qpair_disconnect(struct spdk_nvmf_tcp_qpair *tqpair)
 	}
 }
 
+/* A PDU write failed: the rest of the PDU was dropped, so the host will wait for data
+ * that never comes. QUIESCING is normally only advanced from the socket read callback,
+ * and the host sends nothing until its I/O timeout fires, so mark the qpair and let
+ * nvmf_tcp_poll_group_poll() drive it to disconnect on its next pass. */
+static void
+nvmf_tcp_qpair_write_failed(struct spdk_nvmf_tcp_qpair *tqpair)
+{
+	/* Called once per cancelled PDU, so it must be safe to repeat. */
+	if (tqpair->recv_state < NVME_TCP_PDU_RECV_STATE_QUIESCING) {
+		nvmf_tcp_qpair_set_recv_state(tqpair, NVME_TCP_PDU_RECV_STATE_QUIESCING);
+	}
+
+	/* Already marked, already shutting down, or not polled: nothing to schedule. */
+	if (tqpair->write_err || tqpair->state > NVMF_TCP_QPAIR_STATE_RUNNING ||
+	    tqpair->group == NULL) {
+		return;
+	}
+
+	/* nvmf_tcp_poll_group_poll() drives QUIESCING -> ERROR -> disconnect on its next pass. */
+	tqpair->write_err = true;
+	tqpair->group->num_write_err++;
+}
+
 static void
 _mgmt_pdu_write_done(void *_tqpair, int err)
 {
@@ -1143,7 +1170,8 @@ _mgmt_pdu_write_done(void *_tqpair, int err)
 	struct nvme_tcp_pdu *pdu = tqpair->mgmt_pdu;
 
 	if (spdk_unlikely(err != 0)) {
-		nvmf_tcp_qpair_set_recv_state(tqpair, NVME_TCP_PDU_RECV_STATE_QUIESCING);
+		SPDK_ERRLOG("tqpair %p: mgmt pdu write failed, err %d, disconnecting\n", tqpair, err);
+		nvmf_tcp_qpair_write_failed(tqpair);
 		return;
 	}
 
@@ -1168,7 +1196,9 @@ _req_pdu_write_done(void *req, int err)
 	}
 
 	if (spdk_unlikely(err != 0)) {
-		nvmf_tcp_qpair_set_recv_state(tqpair, NVME_TCP_PDU_RECV_STATE_QUIESCING);
+		SPDK_ERRLOG("tqpair %p: req pdu write failed, req %p state %d cid %u err %d, disconnecting\n",
+			    tqpair, tcp_req, tcp_req->state, tcp_req->req.cmd->nvme_cmd.cid, err);
+		nvmf_tcp_qpair_write_failed(tqpair);
 		return;
 	}
 
@@ -3472,6 +3502,11 @@ nvmf_tcp_poll_group_remove(struct spdk_nvmf_transport_poll_group *group,
 	assert(tqpair->group == tgroup);
 
 	SPDK_DEBUGLOG(nvmf_tcp, "remove tqpair=%p from the tgroup=%p\n", tqpair, tgroup);
+	if (tqpair->write_err) {
+		tqpair->write_err = false;
+		assert(tgroup->num_write_err > 0);
+		tgroup->num_write_err--;
+	}
 	if (tqpair->recv_state == NVME_TCP_PDU_RECV_STATE_AWAIT_REQ) {
 		/* Change the state to move the qpair from the await_req list to the main list
 		 * and prevent adding it again later by nvmf_tcp_qpair_set_recv_state() */
@@ -3570,14 +3605,29 @@ nvmf_tcp_poll_group_poll(struct spdk_nvmf_transport_poll_group *group)
 		SPDK_ERRLOG("Failed to poll sock_group=%p\n", tgroup->sock_group);
 	}
 
-	TAILQ_FOREACH_SAFE(tqpair, &tgroup->await_req, link, tqpair_tmp) {
-		rc2 = nvmf_tcp_sock_process(tqpair);
+	if (spdk_unlikely(tgroup->num_write_err > 0)) {
+		struct spdk_nvmf_tcp_qpair *tqpair, *tmp;
 
-		/* If there was a new socket error, disconnect */
-		if (spdk_unlikely(rc2 < 0)) {
-			nvmf_tcp_qpair_disconnect(tqpair);
-			if (rc == 0) {
-				rc = rc2;
+		TAILQ_FOREACH_SAFE(tqpair, &tgroup->await_req, link, tmp) {
+			if (!tqpair->write_err) {
+				continue;
+			}
+			if (tqpair->state <= NVMF_TCP_QPAIR_STATE_RUNNING &&
+			    tqpair->recv_state == NVME_TCP_PDU_RECV_STATE_QUIESCING) {
+				rc2 = nvmf_tcp_sock_process(tqpair);
+				/* If there was a new socket error, disconnect */
+				if (spdk_unlikely(rc2 < 0)) {
+					nvmf_tcp_qpair_disconnect(tqpair);
+					if (rc == 0) {
+						rc = rc2;
+					}
+				}
+			}
+			/* Keep retrying while PDUs are still being received into this qpair */
+			if (tqpair->state > NVMF_TCP_QPAIR_STATE_RUNNING ||
+			    tqpair->recv_state != NVME_TCP_PDU_RECV_STATE_QUIESCING) {
+				tqpair->write_err = false;
+				tgroup->num_write_err--;
 			}
 		}
 	}
