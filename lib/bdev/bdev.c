@@ -190,6 +190,17 @@ struct spdk_bdev_qos_limit {
 	void (*rewind_quota)(struct spdk_bdev_qos_limit *limit, struct spdk_bdev_io *io);
 };
 
+/*
+ * Directions of I/O that can have a quota of their own (R_BPS, W_BPS) and so need their own
+ * resume point in the QoS walk, see bdev_channel_submit_qos_io().
+ */
+enum {
+	SPDK_BDEV_QOS_DIR_READ,
+	SPDK_BDEV_QOS_DIR_WRITE,
+	SPDK_BDEV_QOS_NUM_DIRS,
+};
+#define SPDK_BDEV_QOS_ALL_DIRS	((1u << SPDK_BDEV_QOS_NUM_DIRS) - 1)
+
 struct spdk_bdev_qos {
 	/** Types of structure of rate limits. */
 	struct spdk_bdev_qos_limit rate_limits[SPDK_BDEV_QOS_NUM_RATE_LIMIT_TYPES];
@@ -221,22 +232,51 @@ struct spdk_bdev_qos {
 	 * spdk_bdev_for_each_channel() order. Only touched by the iteration,
 	 * which is serialized by busy.
 	 */
-	/** Position of the channel to serve first in the next round. */
-	uint32_t rr_start;
+	/** Position of the channel to serve first in the next round, for reads and for writes. */
+	uint32_t rr_start[SPDK_BDEV_QOS_NUM_DIRS];
 	/** Position of the channel being visited in the current pass. */
 	uint32_t iter_pos;
-	/** 0: serve positions >= rr_start, 1: serve positions < rr_start. */
+	/** 0: serve positions >= rr_start, 1: serve positions < rr_start (per direction). */
 	uint32_t iter_pass;
-	/** Position of the last channel that submitted I/O this round. */
-	uint32_t last_served_pos;
+	/**
+	 * Position of the first channel that used up the quota of a direction this round.
+	 * The next round of that direction starts after it, see bdev_channel_submit_qos_io_done().
+	 */
+	uint32_t closed_pos[SPDK_BDEV_QOS_NUM_DIRS];
 	/**
 	 * Channel count seen by the last pass that visited every channel; 0 until
 	 * one has. A pass stopped early on quota has visited only some of them.
 	 */
 	uint32_t num_channels;
-	/** Whether any channel submitted I/O this round. */
-	bool served;
+	/** Whether closed_pos is set for this round. */
+	bool closed[SPDK_BDEV_QOS_NUM_DIRS];
+	/**
+	 * Some channel may hold queued I/O that the walk has to release. Set by whoever queues
+	 * I/O, cleared by the poller when it starts a walk. While it is false the poller
+	 * does not walk the channels, which costs one message per channel.
+	 */
+	bool pending;
+	/** The current walk is a stale-queue scan: it visits every channel and never stops early. */
+	bool scan;
+	/** The poller walks the channels at the latest at this tick, whatever pending says. */
+	uint64_t next_forced_walk;
+	/** Counters for the rr_qos log, reset after each report. */
+	uint64_t skipped_walks;
+	/** I/O released without quota by the stale scan. Written by channel threads, atomically. */
+	uint64_t stale_released;
+	uint64_t next_report;
 };
+
+/*
+ * Safety net against a stuck queue. At least this often the poller walks every channel and does
+ * not stop on an empty quota. A channel that has queued I/O but let none go for SPDK_BDEV_QOS_STALE_MS
+ * gets one I/O released even without quota, per scan. The quota is charged as a debt, so
+ * the average rate stays at the limit. It also covers a missed wakeup of an idle bdev.
+ * SPDK_BDEV_QOS_STALE_MS has to be far above the normal gap between two releases of a channel
+ * (a share of 1 MB/s with 128 KB blocks gives one I/O per 125 ms) and far below the host timeout.
+ */
+#define SPDK_BDEV_QOS_FORCED_WALK_MS	100
+#define SPDK_BDEV_QOS_STALE_MS		1000
 
 struct spdk_bdev_mgmt_channel {
 	/*
@@ -359,6 +399,12 @@ struct spdk_bdev_channel {
 
 	/** List of I/Os queued by QoS. */
 	bdev_io_tailq_t		qos_queued_io;
+
+	/**
+	 * Tick when the QoS queue of this channel last got its first I/O or let one go while others
+	 * stayed queued. Only meaningful while qos_queued_io is not empty.
+	 */
+	uint64_t		qos_progress_tsc;
 };
 
 struct media_event_entry {
@@ -3042,6 +3088,18 @@ bdev_io_do_submit(struct spdk_bdev_channel *bdev_ch, struct spdk_bdev_io *bdev_i
 	}
 }
 
+/*
+ * Tell the QoS poller that some channel holds queued I/O. Called for every I/O that stays queued,
+ * so it only writes when the flag is clear: the cache line is not bounced between the cores.
+ */
+static inline void
+bdev_qos_set_pending(struct spdk_bdev_qos *qos)
+{
+	if (!__atomic_load_n(&qos->pending, __ATOMIC_RELAXED)) {
+		__atomic_store_n(&qos->pending, true, __ATOMIC_RELAXED);
+	}
+}
+
 static bool
 bdev_qos_queue_io(struct spdk_bdev_qos *qos, struct spdk_bdev_io *bdev_io)
 {
@@ -3070,19 +3128,34 @@ bdev_qos_queue_io(struct spdk_bdev_qos *qos, struct spdk_bdev_io *bdev_io)
 	return false;
 }
 
+/*
+ * Release the queued I/O of the channel that the quota lets pass. Only I/O of the directions in
+ * the mask dirs (bit SPDK_BDEV_QOS_DIR_*) are looked at, the others stay queued.
+ */
 static int
-bdev_qos_io_submit(struct spdk_bdev_channel *ch, struct spdk_bdev_qos *qos)
+bdev_qos_io_submit(struct spdk_bdev_channel *ch, struct spdk_bdev_qos *qos, uint32_t dirs)
 {
 	struct spdk_bdev_io		*bdev_io = NULL, *tmp = NULL;
 	int				submitted_ios = 0;
 
 	TAILQ_FOREACH_SAFE(bdev_io, &ch->qos_queued_io, internal.link, tmp) {
+		if (dirs != SPDK_BDEV_QOS_ALL_DIRS && bdev_qos_io_to_limit(bdev_io) &&
+		    !(dirs & (1u << (bdev_is_read_io(bdev_io) ? SPDK_BDEV_QOS_DIR_READ :
+				     SPDK_BDEV_QOS_DIR_WRITE)))) {
+			continue;
+		}
+
 		if (!bdev_qos_queue_io(qos, bdev_io)) {
 			TAILQ_REMOVE(&ch->qos_queued_io, bdev_io, internal.link);
 			bdev_io_do_submit(ch, bdev_io);
 
 			submitted_ios++;
 		}
+	}
+
+	if (submitted_ios > 0 && !TAILQ_EMPTY(&ch->qos_queued_io)) {
+		/* Some I/O left the queue and others still wait: the channel is making progress. */
+		ch->qos_progress_tsc = spdk_get_ticks();
 	}
 
 	return submitted_ios;
@@ -3781,8 +3854,16 @@ _bdev_io_submit(struct spdk_bdev_io *bdev_io)
 		    bdev_abort_queued_io(&bdev_ch->qos_queued_io, bdev_io->u.abort.bio_to_abort)) {
 			_bdev_io_complete_in_submit(bdev_ch, bdev_io, SPDK_BDEV_IO_STATUS_SUCCESS);
 		} else {
+			if (TAILQ_EMPTY(&bdev_ch->qos_queued_io)) {
+				/* The wait of this channel starts now, see bdev_qos_release_stale(). */
+				bdev_ch->qos_progress_tsc = bdev_io->internal.submit_tsc;
+			}
 			TAILQ_INSERT_TAIL(&bdev_ch->qos_queued_io, bdev_io, internal.link);
-			bdev_qos_io_submit(bdev_ch, bdev->internal.qos);
+			bdev_qos_io_submit(bdev_ch, bdev->internal.qos, SPDK_BDEV_QOS_ALL_DIRS);
+			if (!TAILQ_EMPTY(&bdev_ch->qos_queued_io)) {
+				/* Not released at once, so the QoS poller has to walk to this channel. */
+				bdev_qos_set_pending(bdev->internal.qos);
+			}
 		}
 	} else {
 		SPDK_ERRLOG("unknown bdev_ch flag %x found\n", bdev_ch->flags);
@@ -4282,28 +4363,120 @@ bdev_qos_update_max_quota_per_timeslice(struct spdk_bdev_qos *qos)
 }
 
 /*
- * True when a read/write limit (one that applies to every I/O) has no quota
- * left in this timeslice, so no channel can submit anything more.
+ * Tells whether a read (or write) I/O can still pass the limits that apply to it.
+ * An I/O of a direction that no defined limit applies to is never queued, so such a
+ * direction has nothing to release and counts as closed.
+ */
+static bool
+bdev_qos_direction_open(struct spdk_bdev_qos *qos, const int *types, size_t num_types)
+{
+	bool defined = false;
+	size_t i;
+
+	for (i = 0; i < num_types; i++) {
+		struct spdk_bdev_qos_limit *limit = &qos->rate_limits[types[i]];
+
+		if (limit->limit == SPDK_BDEV_QOS_LIMIT_NOT_DEFINED) {
+			continue;
+		}
+		defined = true;
+		if (__atomic_load_n(&limit->remaining_this_timeslice, __ATOMIC_RELAXED) <= 0) {
+			return false;
+		}
+	}
+
+	return defined;
+}
+
+/*
+ * Mask (bit SPDK_BDEV_QOS_DIR_*) of the directions in which an I/O can still pass the limits
+ * in this timeslice.
+ */
+static uint32_t
+bdev_qos_open_dirs(struct spdk_bdev_qos *qos)
+{
+	static const int read_limits[] = {
+		SPDK_BDEV_QOS_RW_IOPS_RATE_LIMIT,
+		SPDK_BDEV_QOS_RW_BPS_RATE_LIMIT,
+		SPDK_BDEV_QOS_R_BPS_RATE_LIMIT,
+	};
+	static const int write_limits[] = {
+		SPDK_BDEV_QOS_RW_IOPS_RATE_LIMIT,
+		SPDK_BDEV_QOS_RW_BPS_RATE_LIMIT,
+		SPDK_BDEV_QOS_W_BPS_RATE_LIMIT,
+	};
+
+	return (bdev_qos_direction_open(qos, read_limits, SPDK_COUNTOF(read_limits)) ?
+		(1u << SPDK_BDEV_QOS_DIR_READ) : 0) |
+	       (bdev_qos_direction_open(qos, write_limits, SPDK_COUNTOF(write_limits)) ?
+		(1u << SPDK_BDEV_QOS_DIR_WRITE) : 0);
+}
+
+/*
+ * True when neither a read nor a write I/O can pass the limits in this timeslice,
+ * so no channel can submit anything more.
  */
 static bool
 bdev_qos_rw_quota_exhausted(struct spdk_bdev_qos *qos)
 {
-	static const int rw_limits[] = {
-		SPDK_BDEV_QOS_RW_IOPS_RATE_LIMIT,
-		SPDK_BDEV_QOS_RW_BPS_RATE_LIMIT,
-	};
-	size_t i;
+	return bdev_qos_open_dirs(qos) == 0;
+}
 
-	for (i = 0; i < SPDK_COUNTOF(rw_limits); i++) {
-		struct spdk_bdev_qos_limit *limit = &qos->rate_limits[rw_limits[i]];
+/*
+ * Release the oldest queued I/O of the channel if the channel is stuck, whatever the quota says.
+ * Stuck means: the queue is not empty and nothing has left it for SPDK_BDEV_QOS_STALE_MS. How long
+ * one I/O waits is no sign of that: with a deep queue and a small share it is normally long.
+ * The quota is charged anyway: remaining_this_timeslice goes negative and the poller keeps
+ * that debt for the next timeslices.
+ */
+static void
+bdev_qos_release_stale(struct spdk_bdev_channel *ch, struct spdk_bdev_qos *qos)
+{
+	struct spdk_bdev_io *bdev_io = TAILQ_FIRST(&ch->qos_queued_io);
+	uint64_t now = spdk_get_ticks();
+	uint64_t size;
+	uint64_t delta;
+	int i;
 
-		if (limit->limit != SPDK_BDEV_QOS_LIMIT_NOT_DEFINED &&
-		    __atomic_load_n(&limit->remaining_this_timeslice, __ATOMIC_RELAXED) <= 0) {
-			return true;
+	if (bdev_io == NULL ||
+	    now - ch->qos_progress_tsc < spdk_get_ticks_hz() * SPDK_BDEV_QOS_STALE_MS / 1000) {
+		return;
+	}
+
+	__atomic_add_fetch(&qos->stale_released, 1, __ATOMIC_RELAXED);
+	/* The forced release is progress too: the next one is due after another SPDK_BDEV_QOS_STALE_MS. */
+	ch->qos_progress_tsc = now;
+	TAILQ_REMOVE(&ch->qos_queued_io, bdev_io, internal.link);
+
+	if (bdev_qos_io_to_limit(bdev_io)) {
+		size = bdev_get_io_size_in_byte(bdev_io);
+		for (i = 0; i < SPDK_BDEV_QOS_NUM_RATE_LIMIT_TYPES; i++) {
+			if (!qos->rate_limits[i].queue_io) {
+				continue;
+			}
+
+			switch (i) {
+			case SPDK_BDEV_QOS_RW_IOPS_RATE_LIMIT:
+				delta = 1;
+				break;
+			case SPDK_BDEV_QOS_RW_BPS_RATE_LIMIT:
+				delta = size;
+				break;
+			case SPDK_BDEV_QOS_R_BPS_RATE_LIMIT:
+				delta = bdev_is_read_io(bdev_io) ? size : 0;
+				break;
+			case SPDK_BDEV_QOS_W_BPS_RATE_LIMIT:
+				delta = bdev_is_read_io(bdev_io) ? 0 : size;
+				break;
+			default:
+				delta = 0;
+				break;
+			}
+			__atomic_sub_fetch(&qos->rate_limits[i].remaining_this_timeslice, delta, __ATOMIC_RELAXED);
 		}
 	}
 
-	return false;
+	bdev_io_do_submit(ch, bdev_io);
 }
 
 /*
@@ -4318,8 +4491,16 @@ bdev_qos_rw_quota_exhausted(struct spdk_bdev_qos *qos)
  *
  * Instead, rotate the starting channel. A round serves positions >= rr_start
  * (pass 0), then, while quota remains, positions < rr_start (pass 1). The
- * next round starts after the last channel that got to submit, so a
+ * next round starts after the first channel that used up the quota, so a
  * backlogged channel waits at most about one timeslice per active channel.
+ *
+ * Reads and writes can have limits of their own (R_BPS, W_BPS), so each direction
+ * has its own start, rr_start[], and its own first channel that used it up,
+ * closed_pos[]. A channel that only sent I/O of the other direction must not move
+ * the start of this one: the channel that took the write quota would be first again
+ * and the other writers would get less. At a channel only the I/O of the directions
+ * that are in their pass are released. With a combined limit both directions close
+ * at the same channel and both starts are always equal.
  * The iteration only stops early once the read/write quota is used up.
  */
 static void
@@ -4329,17 +4510,44 @@ bdev_channel_submit_qos_io(struct spdk_bdev_channel_iter *i, struct spdk_bdev *b
 	struct spdk_bdev_channel *bdev_ch = __io_ch_to_bdev_ch(io_ch);
 	struct spdk_bdev_qos *qos = bdev->internal.qos;
 	uint32_t pos = qos->iter_pos++;
-	bool in_pass = qos->iter_pass == 0 ? pos >= qos->rr_start : pos < qos->rr_start;
+	uint32_t dirs = 0;
 	int status = 0;
+	int d;
 
-	if (in_pass && !TAILQ_EMPTY(&bdev_ch->qos_queued_io)) {
-		if (bdev_qos_io_submit(bdev_ch, qos) > 0) {
-			qos->last_served_pos = pos;
-			qos->served = true;
+	/* The directions whose pass this channel belongs to. */
+	for (d = 0; d < SPDK_BDEV_QOS_NUM_DIRS; d++) {
+		if (qos->iter_pass == 0 ? pos >= qos->rr_start[d] : pos < qos->rr_start[d]) {
+			dirs |= 1u << d;
 		}
-		if (bdev_qos_rw_quota_exhausted(qos)) {
+	}
+
+	if (dirs != 0 && !TAILQ_EMPTY(&bdev_ch->qos_queued_io)) {
+		uint32_t open_before = bdev_qos_open_dirs(qos);
+		uint32_t used_up;
+
+		bdev_qos_io_submit(bdev_ch, qos, dirs);
+		used_up = open_before & ~bdev_qos_open_dirs(qos) & dirs;
+		for (d = 0; d < SPDK_BDEV_QOS_NUM_DIRS; d++) {
+			if ((used_up & (1u << d)) && !qos->closed[d]) {
+				/* A channel thread may take quota meanwhile too: the attribution is then
+				 * approximate, which is enough for rotating the start. */
+				qos->closed_pos[d] = pos;
+				qos->closed[d] = true;
+			}
+		}
+		if (bdev_qos_rw_quota_exhausted(qos) && !qos->scan) {
 			status = 1;
 		}
+	}
+
+	if (qos->scan) {
+		/* Whatever the position in the round, nobody may wait for ever. */
+		bdev_qos_release_stale(bdev_ch, qos);
+	}
+
+	if (!TAILQ_EMPTY(&bdev_ch->qos_queued_io)) {
+		/* Still waiting (or not in this pass), the next poll has to walk again. */
+		bdev_qos_set_pending(qos);
 	}
 
 	spdk_bdev_for_each_channel_continue(i, status);
@@ -4349,6 +4557,7 @@ static void
 bdev_channel_submit_qos_io_done(struct spdk_bdev *bdev, void *ctx, int status)
 {
 	struct spdk_bdev_qos *qos;
+	int d;
 
 	if (bdev == NULL || bdev->internal.qos == NULL) {
 		return;
@@ -4358,11 +4567,15 @@ bdev_channel_submit_qos_io_done(struct spdk_bdev *bdev, void *ctx, int status)
 	/* status 0: this pass visited every channel, so iter_pos is the channel count. */
 	if (status == 0) {
 		qos->num_channels = qos->iter_pos;
+	} else {
+		/* The walk stopped early, the channels left out may still hold queued I/O. */
+		bdev_qos_set_pending(qos);
 	}
 
 	/* Pass 0 visited every channel and quota is left: serve the ones before rr_start. */
-	if (status == 0 && qos->iter_pass == 0 && qos->rr_start > 0 && qos->thread != NULL &&
-	    !bdev_qos_rw_quota_exhausted(qos)) {
+	if (status == 0 && qos->iter_pass == 0 &&
+	    (qos->rr_start[SPDK_BDEV_QOS_DIR_READ] > 0 || qos->rr_start[SPDK_BDEV_QOS_DIR_WRITE] > 0) &&
+	    qos->thread != NULL && !bdev_qos_rw_quota_exhausted(qos)) {
 		qos->iter_pass = 1;
 		qos->iter_pos = 0;
 		spdk_bdev_for_each_channel(bdev, bdev_channel_submit_qos_io, qos,
@@ -4371,21 +4584,25 @@ bdev_channel_submit_qos_io_done(struct spdk_bdev *bdev, void *ctx, int status)
 	}
 
 	/*
-	 * Start the next round after the last channel that submitted, wrapping to
-	 * 0 after the last channel so the next round doesn't begin with a pass 0
-	 * that serves nothing (one for_each_channel walk across every reactor).
+	 * Start the next round of each direction after the first channel that used up its
+	 * quota, wrapping to 0 after the last channel so the next round doesn't begin with a
+	 * pass 0 that serves nothing (one for_each_channel walk across every reactor). If no
+	 * channel used a direction up, everybody was served and its start stays.
 	 *
 	 * Wrap on num_channels, not iter_pos: when the walk stopped early on quota,
-	 * iter_pos is last_served_pos + 1, and wrapping on it would restart every
-	 * round at channel 0, starving the later channels again. Until a full pass
-	 * has counted the channels (and after channels are added or removed) a
-	 * round may still start past the end; that pass 0 visits every channel and
-	 * so sets num_channels, and the wrap applies from the next round.
+	 * iter_pos is only the position after the last visited channel, and wrapping
+	 * on it would restart every round at channel 0, starving the later channels
+	 * again. Until a full pass has counted the channels (and after channels are
+	 * added or removed) a round may still start past the end; that pass 0 visits
+	 * every channel and so sets num_channels, and the wrap applies from the next
+	 * round.
 	 */
-	if (qos->served) {
-		qos->rr_start = qos->last_served_pos + 1;
-		if (qos->num_channels != 0 && qos->rr_start >= qos->num_channels) {
-			qos->rr_start = 0;
+	for (d = 0; d < SPDK_BDEV_QOS_NUM_DIRS; d++) {
+		if (qos->closed[d]) {
+			qos->rr_start[d] = qos->closed_pos[d] + 1;
+			if (qos->num_channels != 0 && qos->rr_start[d] >= qos->num_channels) {
+				qos->rr_start[d] = 0;
+			}
 		}
 	}
 	qos->busy = false;
@@ -4412,6 +4629,18 @@ bdev_channel_poll_qos(void *arg)
 		 *  with a well-behaved timer implementation.
 		 */
 		return SPDK_POLLER_IDLE;
+	}
+
+	if (now >= qos->next_report) {
+		uint64_t stale_released = __atomic_exchange_n(&qos->stale_released, 0, __ATOMIC_RELAXED);
+
+		if (qos->next_report != 0) {
+			SPDK_INFOLOG(rr_qos, "bdev %s, last 30 s: walks skipped, nothing queued: %" PRIu64
+				     ", stale I/O released without quota: %" PRIu64 "\n",
+				     bdev->name, qos->skipped_walks, stale_released);
+		}
+		qos->skipped_walks = 0;
+		qos->next_report = now + spdk_get_ticks_hz() * 30;
 	}
 
 	/* Reset for next round of rate limiting */
@@ -4442,10 +4671,24 @@ bdev_channel_poll_qos(void *arg)
 	}
 
 	if (!qos->busy) {
+		bool scan = now >= qos->next_forced_walk;
+
+		if (!__atomic_load_n(&qos->pending, __ATOMIC_RELAXED) && !scan) {
+			/* Nothing is queued on any channel, a walk would only visit them all for nothing. */
+			qos->skipped_walks++;
+			return SPDK_POLLER_IDLE;
+		}
+
 		qos->busy = true;
+		/* Cleared before the walk: I/O queued from now on sets it again. */
+		__atomic_store_n(&qos->pending, false, __ATOMIC_RELAXED);
+		qos->scan = scan;
+		if (scan) {
+			qos->next_forced_walk = now + spdk_get_ticks_hz() * SPDK_BDEV_QOS_FORCED_WALK_MS / 1000;
+		}
 		qos->iter_pass = 0;
 		qos->iter_pos = 0;
-		qos->served = false;
+		memset(qos->closed, 0, sizeof(qos->closed));
 		spdk_bdev_for_each_channel(bdev, bdev_channel_submit_qos_io, qos,
 					   bdev_channel_submit_qos_io_done);
 	}
@@ -11727,6 +11970,7 @@ spdk_bdev_copy_blocks(struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
 }
 
 SPDK_LOG_REGISTER_COMPONENT(bdev)
+SPDK_LOG_REGISTER_COMPONENT(rr_qos)
 
 static void
 bdev_trace(void)
