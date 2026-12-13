@@ -2546,6 +2546,9 @@ methods:
       - name: size_delta
         type: uint32
         description: Reduce image size to accommodate for encryption tables size
+      - name: ignore_unmap_for_encrypted
+        type: boolean
+        description: Ignore unmap commands for encrypted bdevs
       - name: encryption_format
         type: array
         class: encryption_format
