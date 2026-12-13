@@ -100,6 +100,7 @@ struct bdev_rbd {
 	uint64_t rbd_watch_handle;
 	bool rbd_read_only;
 	bool fail_io;
+	bool ignore_unmap_for_encrypted;
 	uint32_t size_delta;
 	uint64_t reservation_version;
 	uint64_t reservation_epoch;
@@ -1251,13 +1252,23 @@ bdev_rbd_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_io
 		break;
 
 	case SPDK_BDEV_IO_TYPE_WRITE:
-	case SPDK_BDEV_IO_TYPE_UNMAP:
 	case SPDK_BDEV_IO_TYPE_FLUSH:
 	case SPDK_BDEV_IO_TYPE_WRITE_ZEROES:
 #ifdef LIBRBD_SUPPORTS_COMPARE_AND_WRITE_IOVEC
 	case SPDK_BDEV_IO_TYPE_COMPARE_AND_WRITE:
 #endif
 		bdev_rbd_start_aio(bdev_io);
+		break;
+
+	case SPDK_BDEV_IO_TYPE_UNMAP:
+		if (rbd && rbd->ignore_unmap_for_encrypted && rbd->encryption_entries_count > 0) {
+			char *bdev_name = bdev_io->bdev->name;
+			SPDK_DEBUGLOG(bdev_rbd, "Ignore unmap for encrypted bdev %s\n", bdev_name ? bdev_name : "<n/a>");
+			bdev_rbd_io_complete(bdev_io, SPDK_BDEV_IO_STATUS_SUCCESS);
+		}
+		else {
+			bdev_rbd_start_aio(bdev_io);
+		}
 		break;
 
 	case SPDK_BDEV_IO_TYPE_RESET:
@@ -1390,6 +1401,10 @@ bdev_rbd_dump_info_json(void *ctx, struct spdk_json_write_ctx *w)
 		spdk_json_write_named_bool(w, "fail_io", rbd_bdev->fail_io);
 	}
 
+	if (rbd_bdev->ignore_unmap_for_encrypted) {
+		spdk_json_write_named_bool(w, "ignore_unmap_for_encrypted", rbd_bdev->ignore_unmap_for_encrypted);
+	}
+
 	if (rbd_bdev->cluster_name) {
 		bdev_rbd_cluster_dump_entry(rbd_bdev->cluster_name, w);
 		goto end;
@@ -1436,6 +1451,7 @@ bdev_rbd_write_config_json(struct spdk_bdev *bdev, struct spdk_json_write_ctx *w
 	spdk_json_write_named_uint32(w, "block_size", bdev->blocklen);
 	spdk_json_write_named_bool(w, "read_only", rbd->rbd_read_only);
 	spdk_json_write_named_bool(w, "fail_io", rbd->fail_io);
+	spdk_json_write_named_bool(w, "ignore_unmap_for_encrypted", rbd->ignore_unmap_for_encrypted);
 	if (rbd->user_id) {
 		spdk_json_write_named_string(w, "user_id", rbd->user_id);
 	}
@@ -1901,6 +1917,7 @@ bdev_rbd_create(struct spdk_bdev **bdev, const char *name, const char *user_id,
 		const struct spdk_uuid *uuid,
 		bool read_only,
 		bool fail_io,
+		bool ignore_unmap_for_encrypted,
 		uint32_t size_delta,
 		uint32_t encryption_entries_count,
 		const uint32_t *encryption_format,
@@ -1984,6 +2001,7 @@ bdev_rbd_create(struct spdk_bdev **bdev, const char *name, const char *user_id,
 
 	rbd->rbd_read_only = read_only;
 	rbd->fail_io = fail_io;
+	rbd->ignore_unmap_for_encrypted = ignore_unmap_for_encrypted;
 	rbd->size_delta = size_delta;
 	ret = bdev_rbd_init(rbd);
 	if (ret < 0) {

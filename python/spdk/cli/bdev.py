@@ -468,7 +468,8 @@ def add_parser(subparsers):
                                             encryption_format=args.encryption_format,
                                             passphrase=args.passphrase,
                                             fail_io=args.fail_io,
-                                            size_delta=args.size_delta))
+                                            size_delta=args.size_delta,
+                                            ignore_unmap_for_encrypted=args.ignore_unmap_for_encrypted))
 
     p = subparsers.add_parser('bdev_rbd_create', help='Add a bdev with ceph rbd backend')
     p.add_argument('-b', '--name', help="Name of the bdev")
@@ -488,6 +489,7 @@ def add_parser(subparsers):
                    help="Pass phrase(s) for encrypted bdevs, comma separated")
     p.add_argument('--fail-io', action='store_true', help='Fail all IO for this bdev')
     p.add_argument('--size-delta', help='Redue image size to accommodate for encryption tables size', type=int)
+    p.add_argument('--ignore-unmap-for-encrypted', action='store_true', help='Ignore unmap commands for encrypted bdevs')
     p.set_defaults(func=bdev_rbd_create)
 
     def bdev_rbd_delete(args):
