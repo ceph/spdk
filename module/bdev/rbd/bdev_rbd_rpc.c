@@ -66,7 +66,8 @@ static const struct spdk_json_object_decoder rpc_bdev_rbd_create_decoders[] = {
 	{"encryption_format", offsetof(struct rpc_bdev_rbd_create_ctx, encryption_format), rpc_decode_encryption_format, true},
 	{"passphrase", offsetof(struct rpc_bdev_rbd_create_ctx, passphrase), rpc_decode_passphrase, true},
 	{"fail_io", offsetof(struct rpc_bdev_rbd_create_ctx, fail_io), spdk_json_decode_bool, true},
-	{"size_delta", offsetof(struct rpc_bdev_rbd_create_ctx, size_delta), spdk_json_decode_uint32, true}
+	{"size_delta", offsetof(struct rpc_bdev_rbd_create_ctx, size_delta), spdk_json_decode_uint32, true},
+	{"ignore_unmap_for_encrypted", offsetof(struct rpc_bdev_rbd_create_ctx, ignore_unmap_for_encrypted), spdk_json_decode_bool, true}
 };
 
 static void
@@ -97,6 +98,7 @@ rpc_bdev_rbd_create(struct spdk_jsonrpc_request *request,
 			     (const char *const *)req.config,
 			     req.rbd_name,
 			     req.block_size, req.cluster_name, &req.uuid, req.read_only, req.fail_io,
+			     req.ignore_unmap_for_encrypted,
 			     req.size_delta, req.passphrase.count, req.encryption_format.items,
 			     (const char **)req.passphrase.items);
 	if (rc) {
