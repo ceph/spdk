@@ -113,6 +113,15 @@ send_msg_cb(void *ctx)
 }
 
 static void
+thread_msg_ring_type(void)
+{
+	allocate_threads(1);
+	/* spdk_thread_create() is the last spdk_ring_create() in this setup. */
+	CU_ASSERT(g_ut_last_ring_type == SPDK_RING_TYPE_MP_RTS_SC);
+	free_threads();
+}
+
+static void
 thread_send_msg(void)
 {
 	struct spdk_thread *thread0;
@@ -2282,6 +2291,7 @@ main(int argc, char **argv)
 	suite = CU_add_suite("io_channel", NULL, NULL);
 
 	CU_ADD_TEST(suite, thread_alloc);
+	CU_ADD_TEST(suite, thread_msg_ring_type);
 	CU_ADD_TEST(suite, thread_send_msg);
 	CU_ADD_TEST(suite, thread_poller);
 	CU_ADD_TEST(suite, poller_pause);

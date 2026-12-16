@@ -417,11 +417,18 @@ struct spdk_ring {
 	size_t count;
 };
 
+/* Last type passed to spdk_ring_create(), so a unit test can check
+ * which ring a library created. The mock itself ignores the type.
+ */
+enum spdk_ring_type g_ut_last_ring_type;
+
 DEFINE_RETURN_MOCK(spdk_ring_create, struct spdk_ring *);
 struct spdk_ring *
 spdk_ring_create(enum spdk_ring_type type, size_t count, int numa_id)
 {
 	struct spdk_ring *ring;
+
+	g_ut_last_ring_type = type;
 
 	HANDLE_RETURN_MOCK(spdk_ring_create);
 
