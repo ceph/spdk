@@ -122,6 +122,208 @@ thread_msg_ring_type(void)
 }
 
 static void
+ext_msg_count(void *ctx)
+{
+	__atomic_fetch_add((uint32_t *)ctx, 1, __ATOMIC_RELEASE);
+}
+
+static void
+ext_msg_cache_drop(void)
+{
+	struct spdk_msg_cache *cache;
+
+	cache = pthread_getspecific(g_ext_msg_key);
+	if (cache == NULL) {
+		return;
+	}
+	/* setspecific does not run the destructor. Drain while the mempool
+	 * is still alive, then clear the key so process exit does not free
+	 * the cache a second time.
+	 */
+	pthread_setspecific(g_ext_msg_key, NULL);
+	ext_msg_cache_destroy(cache);
+}
+
+static void
+thread_external_msg_cache(void)
+{
+	struct spdk_msg_cache *cache;
+	struct spdk_msg *cached;
+	size_t baseline;
+	uint32_t done;
+	uint32_t i;
+	bool flag;
+
+	allocate_threads(1);
+	set_thread(INVALID_THREAD);
+	baseline = spdk_mempool_count(g_spdk_msg_mempool);
+
+	flag = false;
+	CU_ASSERT(spdk_thread_send_msg(g_ut_threads[0].thread, send_msg_cb, &flag) == 0);
+	CU_ASSERT(!flag);
+	poll_thread(0);
+	CU_ASSERT(flag);
+
+	cache = pthread_getspecific(g_ext_msg_key);
+	SPDK_CU_ASSERT_FATAL(cache != NULL);
+	CU_ASSERT(cache->depth == 1);
+	CU_ASSERT(cache->inflight == 0);
+	cached = cache->head;
+	SPDK_CU_ASSERT_FATAL(cached != NULL);
+	CU_ASSERT(spdk_mempool_count(g_spdk_msg_mempool) == baseline - 1);
+
+	flag = false;
+	CU_ASSERT(spdk_thread_send_msg(g_ut_threads[0].thread, send_msg_cb, &flag) == 0);
+	/* The second send pops the cached message instead of the mempool. */
+	CU_ASSERT(cache->head == NULL);
+	CU_ASSERT(cache->inflight == 1);
+	CU_ASSERT(spdk_mempool_count(g_spdk_msg_mempool) == baseline - 1);
+	poll_thread(0);
+	CU_ASSERT(flag);
+	CU_ASSERT(cache->head == cached);
+	CU_ASSERT(cache->depth == 1);
+	CU_ASSERT(cache->inflight == 0);
+
+	/* One cached message plus MAX new ones. Retire keeps MAX and returns
+	 * the extra message to the mempool.
+	 */
+	done = 0;
+	for (i = 0; i < SPDK_MSG_EXT_CACHE_MAX + 1; i++) {
+		CU_ASSERT(spdk_thread_send_msg(g_ut_threads[0].thread, ext_msg_count, &done) == 0);
+	}
+	poll_thread(0);
+	CU_ASSERT(__atomic_load_n(&done, __ATOMIC_ACQUIRE) == SPDK_MSG_EXT_CACHE_MAX + 1);
+	CU_ASSERT(cache->depth == SPDK_MSG_EXT_CACHE_MAX);
+	CU_ASSERT(cache->inflight == 0);
+	CU_ASSERT(spdk_mempool_count(g_spdk_msg_mempool) == baseline - SPDK_MSG_EXT_CACHE_MAX);
+
+	ext_msg_cache_drop();
+	CU_ASSERT(spdk_mempool_count(g_spdk_msg_mempool) == baseline);
+	free_threads();
+}
+
+#define EXT_MSG_SENDERS 4
+
+struct ext_msg_gate {
+	pthread_mutex_t		lock;
+	pthread_cond_t		cv;
+	struct spdk_thread	*target;
+	uint32_t		completed;
+	int			phase;
+	int			turn;
+};
+
+struct ext_msg_sender {
+	struct ext_msg_gate	*gate;
+	int			id;
+	int			rc;
+	uint32_t		posted;
+	pthread_t		thread;
+};
+
+static void
+ext_msg_wait(struct ext_msg_gate *gate, int phase, int turn)
+{
+	pthread_mutex_lock(&gate->lock);
+	while (gate->phase < phase || (gate->phase == 1 && gate->turn != turn)) {
+		pthread_cond_wait(&gate->cv, &gate->lock);
+	}
+	pthread_mutex_unlock(&gate->lock);
+}
+
+static void *
+ext_msg_sender_fn(void *arg)
+{
+	struct ext_msg_sender *sender = arg;
+	struct ext_msg_gate *gate = sender->gate;
+
+	ext_msg_wait(gate, 1, sender->id);
+	sender->rc = spdk_thread_send_msg(gate->target, ext_msg_count, &gate->completed);
+	__atomic_store_n(&sender->posted, 1, __ATOMIC_RELEASE);
+
+	ext_msg_wait(gate, 2, 0);
+	sender->rc = spdk_thread_send_msg(gate->target, ext_msg_count, &gate->completed);
+	__atomic_store_n(&sender->posted, 2, __ATOMIC_RELEASE);
+
+	ext_msg_wait(gate, 3, 0);
+	return NULL;
+}
+
+static void
+ext_msg_advance(struct ext_msg_gate *gate, int phase, int turn)
+{
+	pthread_mutex_lock(&gate->lock);
+	gate->phase = phase;
+	gate->turn = turn;
+	pthread_cond_broadcast(&gate->cv);
+	pthread_mutex_unlock(&gate->lock);
+}
+
+static void
+thread_external_msg_senders(void)
+{
+	struct ext_msg_gate gate = {0};
+	struct ext_msg_sender senders[EXT_MSG_SENDERS] = {0};
+	size_t baseline;
+	int i;
+
+	allocate_threads(1);
+	set_thread(INVALID_THREAD);
+	baseline = spdk_mempool_count(g_spdk_msg_mempool);
+
+	SPDK_CU_ASSERT_FATAL(pthread_mutex_init(&gate.lock, NULL) == 0);
+	SPDK_CU_ASSERT_FATAL(pthread_cond_init(&gate.cv, NULL) == 0);
+	gate.target = g_ut_threads[0].thread;
+
+	for (i = 0; i < EXT_MSG_SENDERS; i++) {
+		senders[i].gate = &gate;
+		senders[i].id = i;
+		SPDK_CU_ASSERT_FATAL(pthread_create(&senders[i].thread, NULL,
+						    ext_msg_sender_fn, &senders[i]) == 0);
+	}
+
+	/* One sender at a time, so the mempool mock is only used from one
+	 * thread. The poll returns that message to the sender's cache.
+	 */
+	for (i = 0; i < EXT_MSG_SENDERS; i++) {
+		ext_msg_advance(&gate, 1, i);
+		while (__atomic_load_n(&senders[i].posted, __ATOMIC_ACQUIRE) < 1) {
+			sched_yield();
+		}
+		CU_ASSERT(senders[i].rc == 0);
+		while (__atomic_load_n(&gate.completed, __ATOMIC_ACQUIRE) < (uint32_t)(i + 1)) {
+			poll_thread(0);
+		}
+	}
+	CU_ASSERT(spdk_mempool_count(g_spdk_msg_mempool) == baseline - EXT_MSG_SENDERS);
+
+	/* The second send from every caller reuses its cached message. */
+	ext_msg_advance(&gate, 2, 0);
+	for (i = 0; i < EXT_MSG_SENDERS; i++) {
+		while (__atomic_load_n(&senders[i].posted, __ATOMIC_ACQUIRE) < 2) {
+			sched_yield();
+		}
+		CU_ASSERT(senders[i].rc == 0);
+	}
+	CU_ASSERT(spdk_mempool_count(g_spdk_msg_mempool) == baseline - EXT_MSG_SENDERS);
+	while (__atomic_load_n(&gate.completed, __ATOMIC_ACQUIRE) < EXT_MSG_SENDERS * 2) {
+		poll_thread(0);
+	}
+	CU_ASSERT(spdk_mempool_count(g_spdk_msg_mempool) == baseline - EXT_MSG_SENDERS);
+
+	ext_msg_advance(&gate, 3, 0);
+	for (i = 0; i < EXT_MSG_SENDERS; i++) {
+		SPDK_CU_ASSERT_FATAL(pthread_join(senders[i].thread, NULL) == 0);
+	}
+	CU_ASSERT(__atomic_load_n(&gate.completed, __ATOMIC_ACQUIRE) == EXT_MSG_SENDERS * 2);
+	CU_ASSERT(spdk_mempool_count(g_spdk_msg_mempool) == baseline);
+
+	pthread_cond_destroy(&gate.cv);
+	pthread_mutex_destroy(&gate.lock);
+	free_threads();
+}
+
+static void
 thread_send_msg(void)
 {
 	struct spdk_thread *thread0;
@@ -2292,6 +2494,8 @@ main(int argc, char **argv)
 
 	CU_ADD_TEST(suite, thread_alloc);
 	CU_ADD_TEST(suite, thread_msg_ring_type);
+	CU_ADD_TEST(suite, thread_external_msg_cache);
+	CU_ADD_TEST(suite, thread_external_msg_senders);
 	CU_ADD_TEST(suite, thread_send_msg);
 	CU_ADD_TEST(suite, thread_poller);
 	CU_ADD_TEST(suite, poller_pause);
