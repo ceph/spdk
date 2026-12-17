@@ -140,11 +140,7 @@ void spdk_log_set_print_level(enum spdk_log_level level);
  */
 enum spdk_log_level spdk_log_get_print_level(void);
 
-#ifdef DEBUG
 #define SPDK_DEBUGLOG_FLAG_ENABLED(name) spdk_log_get_flag(name)
-#else
-#define SPDK_DEBUGLOG_FLAG_ENABLED(name) false
-#endif
 
 #define SPDK_NOTICELOG(...) \
 	spdk_log(SPDK_LOG_NOTICE, __FILE__, __LINE__, __func__, __VA_ARGS__)
@@ -180,7 +176,6 @@ enum spdk_log_level spdk_log_get_print_level(void);
 		}						\
 	} while (0)
 
-#ifdef DEBUG
 #define SPDK_DEBUGLOG(flag, ...)								\
 	do {											\
 		extern struct spdk_log_flag SPDK_LOG_##flag;					\
@@ -196,11 +191,6 @@ enum spdk_log_level spdk_log_get_print_level(void);
 			spdk_log_dump(stderr, (label), (buf), (len));	\
 		}							\
 	} while (0)
-
-#else
-#define SPDK_DEBUGLOG(...) do { } while (0)
-#define SPDK_LOGDUMP(...) do { } while (0)
-#endif
 
 /**
  * Write messages to the log file. If \c level is set to \c SPDK_LOG_DISABLED,
