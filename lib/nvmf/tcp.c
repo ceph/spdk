@@ -1214,7 +1214,6 @@ nvmf_tcp_qpair_disconnect(struct spdk_nvmf_tcp_qpair *tqpair)
 
 	if (tqpair->state <= NVMF_TCP_QPAIR_STATE_RUNNING) {
 		nvmf_tcp_qpair_set_state(tqpair, NVMF_TCP_QPAIR_STATE_EXITING);
-		assert(tqpair->recv_state == NVME_TCP_PDU_RECV_STATE_ERROR);
 		spdk_poller_unregister(&tqpair->timeout_poller);
 
 		/* This will end up calling nvmf_tcp_close_qpair */
@@ -1902,9 +1901,24 @@ nvmf_tcp_qpair_set_recv_state(struct spdk_nvmf_tcp_qpair *tqpair,
 	}
 
 	if (spdk_unlikely(state == NVME_TCP_PDU_RECV_STATE_QUIESCING)) {
-		if (tqpair->recv_state == NVME_TCP_PDU_RECV_STATE_AWAIT_PDU_CH && tqpair->pdu_in_progress) {
-			SLIST_INSERT_HEAD(&tqpair->tcp_pdu_free_queue, tqpair->pdu_in_progress, slist);
-			tqpair->tcp_pdu_working_count--;
+		/* Give back pdu_in_progress, otherwise tcp_pdu_working_count never reaches 0 and
+		 * QUIESCING can never move on to ERROR. The payload handler clears pdu_in_progress
+		 * before it frees the PDU, so a PDU still set here is not owned by anyone else.
+		 * AWAIT_PDU_BUF is excluded: a request waiting for a control message buffer still
+		 * uses pdu_in_progress when it resumes. */
+		switch (tqpair->recv_state) {
+		case NVME_TCP_PDU_RECV_STATE_AWAIT_PDU_READY:
+		case NVME_TCP_PDU_RECV_STATE_AWAIT_PDU_CH:
+		case NVME_TCP_PDU_RECV_STATE_AWAIT_PDU_PSH:
+		case NVME_TCP_PDU_RECV_STATE_AWAIT_REQ:
+		case NVME_TCP_PDU_RECV_STATE_AWAIT_PDU_PAYLOAD:
+			if (tqpair->pdu_in_progress) {
+				SLIST_INSERT_HEAD(&tqpair->tcp_pdu_free_queue, tqpair->pdu_in_progress, slist);
+				tqpair->tcp_pdu_working_count--;
+			}
+			break;
+		default:
+			break;
 		}
 	}
 
@@ -1924,8 +1938,8 @@ nvmf_tcp_qpair_handle_timeout(void *ctx)
 {
 	struct spdk_nvmf_tcp_qpair *tqpair = ctx;
 
-	assert(tqpair->recv_state == NVME_TCP_PDU_RECV_STATE_ERROR);
-
+	/* recv_state is normally ERROR here, but it can still be QUIESCING if a PDU never completed.
+	 * The host is not responding either way, so close the connection rather than abort. */
 	SPDK_ERRLOG("No pdu coming for tqpair=%p within %d seconds\n", tqpair,
 		    SPDK_NVME_TCP_QPAIR_EXIT_TIMEOUT);
 
@@ -2972,6 +2986,9 @@ nvmf_tcp_req_parse_sgl(struct spdk_nvmf_tcp_req *tcp_req,
 	error_offset = offsetof(struct spdk_nvme_tcp_cmd, ccsqe.dptr.sgl1.generic);
 fatal_err:
 	nvmf_tcp_send_c2h_term_req(tcp_req->pdu->qpair, tcp_req->pdu, fes, error_offset);
+	/* The request never got buffers and never will, so don't leave it in NEED_BUFFER: teardown
+	 * would then try to abort a buffer wait that doesn't exist. */
+	nvmf_tcp_req_set_state(tcp_req, TCP_REQUEST_STATE_COMPLETED);
 }
 
 static void
