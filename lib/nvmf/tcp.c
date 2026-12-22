@@ -2458,7 +2458,7 @@ nvmf_tcp_icreq_handle(struct spdk_nvmf_tcp_transport *ttransport,
 	ic_resp->common.hlen = ic_resp->common.plen =  sizeof(*ic_resp);
 	ic_resp->pfv = 0;
 	ic_resp->cpda = tqpair->cpda;
-	ic_resp->maxh2cdata = ttransport->transport.opts.max_io_size;
+	ic_resp->maxh2cdata = 20*ttransport->transport.opts.max_io_size;
 	ic_resp->dgst.bits.hdgst_enable = tqpair->host_hdgst_enable ? 1 : 0;
 	ic_resp->dgst.bits.ddgst_enable = tqpair->host_ddgst_enable ? 1 : 0;
 
