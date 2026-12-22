@@ -1106,7 +1106,13 @@ nvmf_subsystem_pg_from_connect_cmd(struct spdk_nvmf_request *req)
 
 	assert(nvmf_request_is_fabric_connect(req));
 	assert(req->qpair->ctrlr == NULL);
-	assert(req->iovcnt == 1);
+
+	/* A Connect with no (or too little) data, e.g. SGL length 0, never got a buffer.
+	 * nvmf_ctrlr_cmd_connect() rejects it, so there is no subsystem to look up here. */
+	if (spdk_unlikely(req->iovcnt != 1 ||
+			  req->length < sizeof(struct spdk_nvmf_fabric_connect_data))) {
+		return NULL;
+	}
 
 	data = req->iov[0].iov_base;
 	tgt = req->qpair->transport->tgt;
